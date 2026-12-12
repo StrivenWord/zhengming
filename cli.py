@@ -11,6 +11,11 @@ try:
 except ImportError:
     readline = None
 
+if __package__ in (None, ""):
+    parent_dir = str(Path(__file__).resolve().parent.parent)
+    if parent_dir not in sys.path:
+        sys.path.insert(0, parent_dir)
+
 from zhengming.content import load_content
 from zhengming.engine import GameEngine
 from zhengming.events import PromptEvent
