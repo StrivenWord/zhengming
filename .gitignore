@@ -1,2 +1,6 @@
 __pycache__/
 .DS_Store
+
+# Ignoring game transcripts, which are saved in the working directory by default
+# and by default have timestamped .log filenames.
+*.log
