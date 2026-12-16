@@ -82,6 +82,9 @@ VERB_SYNONYMS: dict[str, str] = {
     "quit": "QUIT",
     "exit": "QUIT",
     "q": "QUIT",
+    "script": "SCRIPT",
+    "transcript": "SCRIPT",
+    "log": "SCRIPT",
     # Queries & records
     "status": "STATUS",
     "score": "STATUS",
@@ -263,6 +266,14 @@ def parse_command(raw: str) -> ParsedCommand:
             unknown_word=tokens[0].upper(),
             suggestion=suggest_nearest_verb(first_lower),
         )
+
+    # File-path-bearing meta commands (SCRIPT/TRANSCRIPT/LOG) preserve literal raw filename
+    # without stripping periods or changing case.
+    if canonical == "SCRIPT":
+        raw_stripped = raw.strip()
+        first_token = raw_stripped.split(None, 1)[0]
+        arg = raw_stripped[len(first_token):].strip()
+        return ParsedCommand(raw=raw, kind="command", verb="SCRIPT", direct=arg)
 
     rest = tokens[1:]
     # Strip optional "up" in "pick up <obj>" or "at" in "look at <obj>".

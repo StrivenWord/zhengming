@@ -128,6 +128,14 @@ class PromptEvent:
     context: str = ""
 
 
+@dataclass(frozen=True)
+class TranscriptControlEvent:
+    """Signals the CLI session runner to start or stop writing a transcript file."""
+
+    action: str  # "start" or "stop"
+    filepath: str = ""
+
+
 # Union type representing any event emitted by the engine.
 GameEvent = (
     BandEvent
@@ -141,4 +149,5 @@ GameEvent = (
     | OverlayEvent
     | AdvisoryEvent
     | PromptEvent
+    | TranscriptControlEvent
 )

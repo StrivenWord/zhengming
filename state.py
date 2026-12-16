@@ -68,6 +68,8 @@ class GameState:
     active_choices: list[ChoiceOption] = field(default_factory=list)
     pending_confirmation: PendingConfirmation | None = None
     active_draft_id: str = "invitation_draft"
+    is_scripting: bool = False
+    script_path: str = ""
     should_quit: bool = False
     prefs: DisplayPreferences = field(default_factory=DisplayPreferences)
 

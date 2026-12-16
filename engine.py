@@ -6,7 +6,9 @@ All game text is sourced from GameContent (loaded from ./content/*.toml).
 
 from __future__ import annotations
 
-from zhengming.content import GameContent, NpcContent, ObjectContent, RoomContent
+from datetime import datetime
+from pathlib import Path
+
 from zhengming.events import (
     AdvisoryEvent,
     BandEvent,
@@ -21,6 +23,7 @@ from zhengming.events import (
     RecordTagEvent,
     RoomEvent,
     SystemEvent,
+    TranscriptControlEvent,
 )
 from zhengming.glyphs import GLYPH_REGISTRY
 from zhengming.parser import ParsedCommand, is_all_target, parse_command
@@ -231,6 +234,8 @@ class GameEngine:
             return self._cmd_width(cmd.direct)
         if verb == "HANZI":
             return self._cmd_hanzi(cmd.direct)
+        if verb == "SCRIPT":
+            return self._cmd_script(cmd.direct)
         if verb == "QUIT":
             self.state.pending_confirmation = PendingConfirmation(
                 action="QUIT",
@@ -683,6 +688,64 @@ class GameEngine:
             return [SystemEvent("Usage: HANZI GLOSS | BARE | OFF.", tone="warning")]
         self.state.prefs.hanzi = mode
         return [SystemEvent(self.content.messages["hanzi_changed"].format(mode=mode.upper()), tone="dim")]
+
+    def _cmd_script(self, target_query: str) -> list[GameEvent]:
+        cleaned = target_query.strip()
+        tokens = cleaned.split() if cleaned else []
+        first = tokens[0].lower() if tokens else ""
+
+        if first in ("off", "stop", "close", "end"):
+            if not self.state.is_scripting:
+                msg = self.content.messages.get(
+                    "script_already_off",
+                    "Transcript logging is not currently active.",
+                )
+                return [SystemEvent(msg, tone="dim")]
+            curr_path = self.state.script_path
+            self.state.is_scripting = False
+            self.state.script_path = ""
+            msg = self.content.messages.get(
+                "script_stopped",
+                "Transcript logging stopped. Saved to {path}.",
+            ).format(path=curr_path)
+            return [
+                TranscriptControlEvent(action="stop", filepath=curr_path),
+                SystemEvent(msg, tone="dim"),
+            ]
+
+        # Starting / turning transcript on
+        filename_arg = ""
+        if first in ("on", "start"):
+            filename_arg = " ".join(tokens[1:]).strip()
+        else:
+            filename_arg = cleaned
+
+        if self.state.is_scripting:
+            msg = self.content.messages.get(
+                "script_already_on",
+                "Transcript logging is already active (saving to {path}). Use SCRIPT OFF first to stop.",
+            ).format(path=self.state.script_path)
+            return [SystemEvent(msg, tone="warning")]
+
+        if filename_arg:
+            dest_path = filename_arg
+            # If overridden filename has no extension, ensure default .log extension
+            if not Path(dest_path).suffix:
+                dest_path = f"{dest_path}.log"
+        else:
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            dest_path = f"zhengming_{stamp}.log"
+
+        self.state.is_scripting = True
+        self.state.script_path = dest_path
+        msg = self.content.messages.get(
+            "script_started",
+            "Transcript logging started. Output will be saved to {path}.",
+        ).format(path=dest_path)
+        return [
+            TranscriptControlEvent(action="start", filepath=dest_path),
+            SystemEvent(msg, tone="dim"),
+        ]
 
     # --- Event builders ---
 
