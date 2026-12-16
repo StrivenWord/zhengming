@@ -23,7 +23,7 @@ from zhengming.events import (
     SystemEvent,
 )
 from zhengming.glyphs import GLYPH_REGISTRY
-from zhengming.parser import ParsedCommand, parse_command
+from zhengming.parser import ParsedCommand, is_all_target, parse_command
 from zhengming.state import GameState, PendingConfirmation
 
 
@@ -165,23 +165,23 @@ class GameEngine:
         if verb == "LOOK":
             return [self._build_room_event(force_verbose=True)]
         if verb == "EXAMINE":
-            return self._cmd_examine(cmd.direct)
+            return self._cmd_examine(cmd.direct, exclude=cmd.exclude)
         if verb == "READ":
-            return self._cmd_read(cmd.direct)
+            return self._cmd_read(cmd.direct, exclude=cmd.exclude)
         if verb == "INVENTORY":
             return self._cmd_inventory()
         if verb == "TAKE":
-            return self._cmd_take(cmd.direct)
+            return self._cmd_take(cmd.direct, exclude=cmd.exclude)
         if verb == "DROP":
-            return self._cmd_drop(cmd.direct)
+            return self._cmd_drop(cmd.direct, exclude=cmd.exclude)
         if verb == "GO":
             return self._cmd_go(cmd.direct)
         if verb == "ASK":
             return self._cmd_ask(cmd.direct, cmd.indirect)
         if verb == "SHOW":
-            return self._cmd_show(cmd.direct, cmd.indirect)
+            return self._cmd_show(cmd.direct, cmd.indirect, exclude=cmd.exclude)
         if verb == "COMPARE":
-            return self._cmd_compare(cmd.direct, cmd.indirect)
+            return self._cmd_compare(cmd.direct, cmd.indirect, exclude=cmd.exclude)
         if verb == "SEND":
             return self._cmd_send(cmd.direct)
         if verb == "WAIT":
@@ -253,6 +253,40 @@ class GameEngine:
         room_ids = self.state.room_objects.get(self.state.current_room, [])
         return list(self.state.inventory) + list(room_ids)
 
+    def _listed_room_object_ids(self) -> list[str]:
+        """Return object IDs explicitly listed in the current room, preserving order."""
+        return list(self.state.room_objects.get(self.state.current_room, []))
+
+    def _listed_accessible_object_ids(self) -> list[str]:
+        """Return explicitly listed object IDs in the room followed by carried items."""
+        room_ids = self._listed_room_object_ids()
+        carried_ids = [oid for oid in self.state.inventory if oid not in room_ids]
+        return room_ids + carried_ids
+
+    def _resolve_all_objects(
+        self,
+        pool_ids: list[str],
+        exclude: str,
+        empty_message: str,
+    ) -> tuple[list[ObjectContent], list[GameEvent]]:
+        """Resolve an 'all' selector (and optional exclusion) over an ordered object ID pool."""
+        if not pool_ids:
+            return [], [SystemEvent(empty_message, tone="warning")]
+        filtered_ids = list(pool_ids)
+        if exclude:
+            excluded_obj = self._find_object(exclude, pool=filtered_ids)
+            if excluded_obj is None:
+                # If the excluded item is visible elsewhere (e.g. already carried), allow excluding it as a no-op;
+                # otherwise report the unrecognized target rather than acting on everything after a typo.
+                if self._find_object(exclude) is None:
+                    msg = self.content.messages["object_not_found"].format(target=exclude)
+                    return [], [SystemEvent(msg, tone="warning")]
+            else:
+                filtered_ids = [oid for oid in filtered_ids if oid != excluded_obj.id]
+                if not filtered_ids:
+                    return [], [SystemEvent(empty_message, tone="warning")]
+        return [self.content.objects[oid] for oid in filtered_ids], []
+
     def _visible_npcs(self) -> list[NpcContent]:
         return [
             npc
@@ -287,39 +321,65 @@ class GameEngine:
 
     # --- Verb implementations ---
 
-    def _cmd_examine(self, target: str) -> list[GameEvent]:
+    def _examine_object(self, obj: ObjectContent) -> list[GameEvent]:
+        return [
+            NarrationEvent(obj.examine),
+            SystemEvent(f"Provenance: {obj.provenance} · {obj.permission}", tone="dim"),
+        ]
+
+    def _cmd_examine(self, target: str, exclude: str = "") -> list[GameEvent]:
         if not target:
             return [SystemEvent(self.content.messages["missing_object"].format(verb="EXAMINE"), tone="warning")]
+        if is_all_target(target):
+            objs, err = self._resolve_all_objects(
+                self._listed_accessible_object_ids(),
+                exclude=exclude,
+                empty_message="There is nothing here to examine. No time passed.",
+            )
+            if err:
+                return err
+            events: list[GameEvent] = []
+            for obj in objs:
+                events.append(SystemEvent(f"[{obj.name}]", tone="dim"))
+                events.extend(self._examine_object(obj))
+            return events
         obj = self._find_object(target)
         if obj is not None:
-            return [
-                NarrationEvent(obj.examine),
-                SystemEvent(f"Provenance: {obj.provenance} · {obj.permission}", tone="dim"),
-            ]
+            return self._examine_object(obj)
         npc = self._find_npc(target)
         if npc is not None:
             return [NarrationEvent(npc.examine)]
         return [SystemEvent(self.content.messages["object_not_found"].format(target=target), tone="warning")]
 
-    def _cmd_read(self, target: str) -> list[GameEvent]:
+    def _read_object(self, obj: ObjectContent) -> DocumentEvent:
+        return DocumentEvent(
+            title=obj.name.upper(),
+            doc_class=obj.doc_class,
+            seal=obj.seal,
+            provenance=obj.provenance,
+            permission=obj.permission,
+            language=obj.language,
+            body=obj.body,
+            gloss=obj.gloss,
+            footer_verbs=obj.footer_verbs,
+        )
+
+    def _cmd_read(self, target: str, exclude: str = "") -> list[GameEvent]:
         if not target:
             return [SystemEvent(self.content.messages["missing_object"].format(verb="READ"), tone="warning")]
+        if is_all_target(target):
+            objs, err = self._resolve_all_objects(
+                self._listed_accessible_object_ids(),
+                exclude=exclude,
+                empty_message="There is nothing here to read. No time passed.",
+            )
+            if err:
+                return err
+            return [self._read_object(obj) for obj in objs]
         obj = self._find_object(target)
         if obj is None:
             return [SystemEvent(self.content.messages["object_not_found"].format(target=target), tone="warning")]
-        return [
-            DocumentEvent(
-                title=obj.name.upper(),
-                doc_class=obj.doc_class,
-                seal=obj.seal,
-                provenance=obj.provenance,
-                permission=obj.permission,
-                language=obj.language,
-                body=obj.body,
-                gloss=obj.gloss,
-                footer_verbs=obj.footer_verbs,
-            )
-        ]
+        return [self._read_object(obj)]
 
     def _cmd_inventory(self) -> list[GameEvent]:
         if not self.state.inventory:
@@ -330,32 +390,62 @@ class GameEngine:
             lines.append(f"  - {obj.name} ({obj.provenance})")
         return [NarrationEvent("\n".join(lines))]
 
-    def _cmd_take(self, target: str) -> list[GameEvent]:
-        if not target:
-            return [SystemEvent(self.content.messages["missing_object"].format(verb="TAKE"), tone="warning")]
-        if self._find_object(target, pool=self.state.inventory) is not None:
-            obj = self._find_object(target, pool=self.state.inventory)
-            assert obj is not None
-            return [SystemEvent(self.content.messages["already_carrying"].format(name=obj.name), tone="dim")]
-        room_ids = self.state.room_objects.get(self.state.current_room, [])
-        obj = self._find_object(target, pool=room_ids)
-        if obj is None:
-            return [SystemEvent(self.content.messages["object_not_found"].format(target=target), tone="warning")]
+    def _take_object(self, obj: ObjectContent) -> list[GameEvent]:
         if not obj.portable:
             return [SystemEvent(self.content.messages["cannot_take"].format(name=obj.name), tone="warning")]
+        room_ids = self.state.room_objects.get(self.state.current_room, [])
         room_ids.remove(obj.id)
         self.state.inventory.append(obj.id)
         return [SystemEvent(self.content.messages["taken"].format(name=obj.name), tone="normal")]
 
-    def _cmd_drop(self, target: str) -> list[GameEvent]:
+    def _cmd_take(self, target: str, exclude: str = "") -> list[GameEvent]:
         if not target:
-            return [SystemEvent(self.content.messages["missing_object"].format(verb="DROP"), tone="warning")]
-        obj = self._find_object(target, pool=self.state.inventory)
+            return [SystemEvent(self.content.messages["missing_object"].format(verb="TAKE"), tone="warning")]
+        if is_all_target(target):
+            objs, err = self._resolve_all_objects(
+                self._listed_room_object_ids(),
+                exclude=exclude,
+                empty_message="There is nothing here to take. No time passed.",
+            )
+            if err:
+                return err
+            events: list[GameEvent] = []
+            for obj in objs:
+                events.extend(self._take_object(obj))
+            return events
+        inv_obj = self._find_object(target, pool=self.state.inventory)
+        if inv_obj is not None:
+            return [SystemEvent(self.content.messages["already_carrying"].format(name=inv_obj.name), tone="dim")]
+        room_ids = self.state.room_objects.get(self.state.current_room, [])
+        obj = self._find_object(target, pool=room_ids)
         if obj is None:
-            return [SystemEvent(self.content.messages["not_carrying"].format(name=target), tone="warning")]
+            return [SystemEvent(self.content.messages["object_not_found"].format(target=target), tone="warning")]
+        return self._take_object(obj)
+
+    def _drop_object(self, obj: ObjectContent) -> list[GameEvent]:
         self.state.inventory.remove(obj.id)
         self.state.room_objects.setdefault(self.state.current_room, []).append(obj.id)
         return [SystemEvent(self.content.messages["dropped"].format(name=obj.name), tone="normal")]
+
+    def _cmd_drop(self, target: str, exclude: str = "") -> list[GameEvent]:
+        if not target:
+            return [SystemEvent(self.content.messages["missing_object"].format(verb="DROP"), tone="warning")]
+        if is_all_target(target):
+            objs, err = self._resolve_all_objects(
+                list(self.state.inventory),
+                exclude=exclude,
+                empty_message=self.content.messages["nothing_carried"],
+            )
+            if err:
+                return err
+            events: list[GameEvent] = []
+            for obj in objs:
+                events.extend(self._drop_object(obj))
+            return events
+        obj = self._find_object(target, pool=self.state.inventory)
+        if obj is None:
+            return [SystemEvent(self.content.messages["not_carrying"].format(name=target), tone="warning")]
+        return self._drop_object(obj)
 
     def _cmd_go(self, destination: str) -> list[GameEvent]:
         if not destination:
@@ -402,28 +492,17 @@ class GameEngine:
             events.append(DialogueEvent(speaker=npc.name, text=npc.default_reply))
         return events
 
-    def _cmd_show(self, obj_query: str, npc_query: str) -> list[GameEvent]:
-        if not obj_query:
-            return [SystemEvent(self.content.messages["missing_object"].format(verb="SHOW"), tone="warning")]
-        obj = self._find_object(obj_query)
-        if obj is None:
-            return [SystemEvent(self.content.messages["object_not_found"].format(target=obj_query), tone="warning")]
+    def _show_object_to_npc(
+        self,
+        obj: ObjectContent,
+        npc: NpcContent,
+        announce_default_audience: bool,
+    ) -> list[GameEvent]:
         events: list[GameEvent] = []
-        npc: NpcContent | None = None
-        if npc_query:
-            npc = self._find_npc(npc_query)
-            if npc is None:
-                return [SystemEvent(self.content.messages["npc_not_found"].format(target=npc_query), tone="warning")]
-        else:
-            # Context-sensitive default audience (§1, §29), announced in dim text.
-            visible = self._visible_npcs()
-            if not visible:
-                return [SystemEvent("There is no one here to show that to. No time passed.", tone="warning")]
-            npc = visible[0]
+        if announce_default_audience:
             default_cmd = f"SHOW {obj.name.upper()} TO {npc.name.upper()}"
             note = self.content.messages["default_audience_note"].format(command=default_cmd)
             events.append(SystemEvent(f"[{note}]", tone="dim"))
-
         reply = npc.show_default.format(item=obj.name)
         events.append(DialogueEvent(speaker=npc.name, text=reply))
         record = self.state.add_record(
@@ -440,29 +519,120 @@ class GameEngine:
         )
         return events
 
-    def _cmd_compare(self, first_query: str, second_query: str) -> list[GameEvent]:
-        if not first_query or not second_query:
-            return [SystemEvent("Usage: COMPARE <first document> WITH <second document>.", tone="warning")]
-        first = self._find_object(first_query)
-        second = self._find_object(second_query)
-        if first is None or second is None:
-            missing = first_query if first is None else second_query
-            return [SystemEvent(self.content.messages["object_not_found"].format(target=missing), tone="warning")]
+    def _resolve_show_audience(self, npc_query: str) -> tuple[NpcContent | None, list[GameEvent]]:
+        if npc_query:
+            npc = self._find_npc(npc_query)
+            if npc is None:
+                return None, [SystemEvent(self.content.messages["npc_not_found"].format(target=npc_query), tone="warning")]
+            return npc, []
+        # Context-sensitive default audience (§1, §29), announced in dim text.
+        visible = self._visible_npcs()
+        if not visible:
+            return None, [SystemEvent("There is no one here to show that to. No time passed.", tone="warning")]
+        return visible[0], []
+
+    def _cmd_show(self, obj_query: str, npc_query: str, exclude: str = "") -> list[GameEvent]:
+        if not obj_query:
+            return [SystemEvent(self.content.messages["missing_object"].format(verb="SHOW"), tone="warning")]
+        if is_all_target(obj_query):
+            objs, err = self._resolve_all_objects(
+                self._listed_accessible_object_ids(),
+                exclude=exclude,
+                empty_message="There is nothing here to show. No time passed.",
+            )
+            if err:
+                return err
+            npc, npc_err = self._resolve_show_audience(npc_query)
+            if npc_err or npc is None:
+                return npc_err
+            events: list[GameEvent] = []
+            for obj in objs:
+                events.extend(
+                    self._show_object_to_npc(
+                        obj,
+                        npc,
+                        announce_default_audience=not npc_query,
+                    )
+                )
+            return events
+        obj = self._find_object(obj_query)
+        if obj is None:
+            return [SystemEvent(self.content.messages["object_not_found"].format(target=obj_query), tone="warning")]
+        npc, npc_err = self._resolve_show_audience(npc_query)
+        if npc_err or npc is None:
+            return npc_err
+        return self._show_object_to_npc(
+            obj,
+            npc,
+            announce_default_audience=not npc_query,
+        )
+
+    def _build_compare_panel(self, first: ObjectContent, second: ObjectContent) -> PanelEvent:
         lines = [
             f"- {first.name} [{first.doc_class} / {first.provenance}]",
             f"+ {second.name} [{second.doc_class} / {second.provenance}]",
             "",
             "Dummy comparison output: both documents are loaded from content/objects.toml.",
         ]
-        return [
-            PanelEvent(
-                heading=f"COMPARE: {first.name.upper()} vs {second.name.upper()}",
-                glyph_key="evidence",
-                lines=tuple(lines),
+        return PanelEvent(
+            heading=f"COMPARE: {first.name.upper()} vs {second.name.upper()}",
+            glyph_key="evidence",
+            lines=tuple(lines),
+        )
+
+    def _cmd_compare(self, first_query: str, second_query: str, exclude: str = "") -> list[GameEvent]:
+        if not first_query or not second_query:
+            return [SystemEvent("Usage: COMPARE <first document> WITH <second document>.", tone="warning")]
+        first_is_all = is_all_target(first_query)
+        second_is_all = is_all_target(second_query)
+        if first_is_all or second_is_all:
+            accessible_ids = self._listed_accessible_object_ids()
+            objs, err = self._resolve_all_objects(
+                accessible_ids,
+                exclude=exclude,
+                empty_message="There are no documents here to compare. No time passed.",
             )
-        ]
+            if err:
+                return err
+            if first_is_all and second_is_all:
+                if len(objs) < 2:
+                    return [SystemEvent("You need at least two documents to compare. No time passed.", tone="warning")]
+                return [
+                    self._build_compare_panel(objs[i], objs[j])
+                    for i in range(len(objs))
+                    for j in range(i + 1, len(objs))
+                ]
+            if first_is_all:
+                second = self._find_object(second_query)
+                if second is None:
+                    return [SystemEvent(self.content.messages["object_not_found"].format(target=second_query), tone="warning")]
+                others = [obj for obj in objs if obj.id != second.id]
+                if not others:
+                    return [SystemEvent(f"There are no other documents here to compare with {second.name}. No time passed.", tone="warning")]
+                return [self._build_compare_panel(obj, second) for obj in others]
+            first = self._find_object(first_query)
+            if first is None:
+                return [SystemEvent(self.content.messages["object_not_found"].format(target=first_query), tone="warning")]
+            others = [obj for obj in objs if obj.id != first.id]
+            if not others:
+                return [SystemEvent(f"There are no other documents here to compare with {first.name}. No time passed.", tone="warning")]
+            return [self._build_compare_panel(first, obj) for obj in others]
+
+        first = self._find_object(first_query)
+        second = self._find_object(second_query)
+        if first is None or second is None:
+            missing = first_query if first is None else second_query
+            return [SystemEvent(self.content.messages["object_not_found"].format(target=missing), tone="warning")]
+        return [self._build_compare_panel(first, second)]
 
     def _cmd_send(self, target_query: str) -> list[GameEvent]:
+        if target_query and is_all_target(target_query):
+            return [
+                SystemEvent(
+                    "SEND requires a single specific document so each transmission can be confirmed. No time passed.",
+                    tone="warning",
+                )
+            ]
         query = target_query or self.state.active_draft_id
         obj = self._find_object(query)
         if obj is None:

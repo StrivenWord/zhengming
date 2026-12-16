@@ -106,6 +106,25 @@ PREPOSITIONS: frozenset[str] = frozenset({"about", "to", "with", "for", "at", "o
 # Articles stripped from noun phrases to improve matching.
 STOP_ARTICLES: frozenset[str] = frozenset({"the", "a", "an", "my"})
 
+# Universal object phrases normalized to the canonical "all" selector.
+ALL_PHRASES: frozenset[str] = frozenset(
+    {
+        "all",
+        "everything",
+        "all items",
+        "all of items",
+        "all objects",
+        "all of objects",
+        "all things",
+        "all of things",
+        "all of them",
+        "them all",
+    }
+)
+
+# Words introducing an excluded object after an "all" target (e.g., TAKE ALL EXCEPT DRAFT).
+EXCLUSION_WORDS: frozenset[str] = frozenset({"except", "but"})
+
 # Full-width punctuation normalized to ASCII spaces or equivalents (§30).
 FULLWIDTH_TRANSLATION = str.maketrans(
     {
@@ -125,6 +144,11 @@ FULLWIDTH_TRANSLATION = str.maketrans(
 )
 
 
+def is_all_target(phrase: str) -> bool:
+    """Return True if a cleaned noun phrase targets all explicitly listed items."""
+    return phrase.strip().lower() in ALL_PHRASES
+
+
 @dataclass(frozen=True)
 class ParsedCommand:
     """Normalized result of parsing one player input line."""
@@ -138,6 +162,17 @@ class ParsedCommand:
     choice_number: int | None = None
     unknown_word: str = ""
     suggestion: str = ""
+    exclude: str = ""
+
+    @property
+    def is_all(self) -> bool:
+        """Return True when the direct object targets all explicitly listed items."""
+        return is_all_target(self.direct)
+
+    @property
+    def is_indirect_all(self) -> bool:
+        """Return True when the indirect object targets all explicitly listed items."""
+        return is_all_target(self.indirect)
 
 
 def normalize_input(raw: str) -> str:
@@ -153,6 +188,29 @@ def _clean_phrase(tokens: list[str]) -> str:
     if not filtered:
         return " ".join(tokens).lower()
     return " ".join(filtered).lower()
+
+
+def _normalize_target_phrase(tokens: list[str]) -> str:
+    """Clean a noun phrase and collapse universal selectors to 'all'."""
+    cleaned = _clean_phrase(tokens)
+    if cleaned in ALL_PHRASES:
+        return "all"
+    return cleaned
+
+
+def _parse_direct_phrase(tokens: list[str]) -> tuple[str, str]:
+    """Parse direct-object tokens into (target, excluded_target)."""
+    for idx, tok in enumerate(tokens):
+        if idx > 0 and tok.lower() in EXCLUSION_WORDS:
+            head = _normalize_target_phrase(tokens[:idx])
+            tail_tokens = tokens[idx + 1 :]
+            if head == "all" and tail_tokens:
+                if tail_tokens[0].lower() == "for" and len(tail_tokens) > 1:
+                    tail_tokens = tail_tokens[1:]
+                excluded = _clean_phrase(tail_tokens)
+                if excluded:
+                    return "all", excluded
+    return _normalize_target_phrase(tokens), ""
 
 
 def suggest_nearest_verb(word: str) -> str:
@@ -220,12 +278,16 @@ def parse_command(raw: str) -> ParsedCommand:
     # Split direct and indirect phrases around the first recognized preposition.
     prep_index = None
     for idx, tok in enumerate(rest):
-        if tok.lower() in PREPOSITIONS and idx > 0:
+        lower_tok = tok.lower()
+        if lower_tok in PREPOSITIONS and idx > 0:
+            # Keep "except for <item>" together as an exclusion rather than splitting on "for".
+            if lower_tok == "for" and rest[idx - 1].lower() == "except":
+                continue
             prep_index = idx
             break
 
     if prep_index is not None:
-        direct_phrase = _clean_phrase(rest[:prep_index])
+        direct_phrase, exclude_phrase = _parse_direct_phrase(rest[:prep_index])
         prep_word = rest[prep_index].lower()
         indirect_phrase = _clean_phrase(rest[prep_index + 1 :])
         return ParsedCommand(
@@ -235,11 +297,14 @@ def parse_command(raw: str) -> ParsedCommand:
             direct=direct_phrase,
             preposition=prep_word,
             indirect=indirect_phrase,
+            exclude=exclude_phrase,
         )
 
+    direct_phrase, exclude_phrase = _parse_direct_phrase(rest)
     return ParsedCommand(
         raw=raw,
         kind="command",
         verb=canonical,
-        direct=_clean_phrase(rest),
+        direct=direct_phrase,
+        exclude=exclude_phrase,
     )
