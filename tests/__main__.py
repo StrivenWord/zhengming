@@ -109,7 +109,6 @@ def main(argv: list[str] | None = None) -> int:
         if not report.all_passed:
             exit_code = 1
 
-    # Default behavior when no specific inspection flag is passed: run test suite.
     if not (args.inspect or args.trace_parse or args.detail):
         report = run_test_suite(subsystem_filter=args.subsystem)
         events.append(build_suite_overlay(report, include_tests=args.list, width=prefs.width))
